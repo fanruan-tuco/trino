@@ -32,6 +32,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.memory.ClusterMemoryPoolManager;
 import io.trino.spi.resourcegroups.ResourceGroup;
 import io.trino.spi.resourcegroups.ResourceGroupId;
+import io.trino.spi.resourcegroups.SchedulingPolicy;
 import io.trino.spi.resourcegroups.SelectionContext;
 import io.trino.spi.resourcegroups.SelectionCriteria;
 import jakarta.annotation.PostConstruct;
@@ -40,6 +41,7 @@ import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
 import java.util.AbstractMap;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
@@ -47,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
@@ -63,6 +66,8 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.Duration.succinctNanos;
 import static io.trino.spi.StandardErrorCode.CONFIGURATION_INVALID;
 import static io.trino.spi.StandardErrorCode.CONFIGURATION_UNAVAILABLE;
+import static io.trino.spi.resourcegroups.SchedulingPolicy.FAIR;
+import static io.trino.spi.resourcegroups.SchedulingPolicy.QUERY_PRIORITY;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 
@@ -237,22 +242,42 @@ public class DbResourceGroupConfigurationManager
             Map<ResourceGroup, ResourceGroupSpec> changedGroups = findChangedGroups(templateToGroup, newResourceGroupSpecs);
             Set<ResourceGroup> deletedGroups = findDeletedGroups(templateToGroup, newResourceGroupSpecs);
 
-            this.cpuQuotaPeriod.set(managerSpec.getCpuQuotaPeriod());
-            this.physicalDataScanQuotaPeriod.set(managerSpec.getPhysicalDataScanQuotaPeriod());
-            this.rootGroups.set(managerSpec.getRootGroups());
+            Optional<Duration> previousCpuQuotaPeriod = this.cpuQuotaPeriod.get();
+            Optional<Duration> previousPhysicalDataScanQuotaPeriod = this.physicalDataScanQuotaPeriod.get();
+            Map<ResourceGroup, ResourceGroupRuntimeState> previousGroupStates = snapshotConfiguredGroups();
+            Map<ResourceGroup, ResourceGroupSpec> previousGroupSpecs = previousGroupStates.keySet().stream()
+                    .map(group -> Map.entry(group, specsUsedToConfigureGroups.get(group.getId())))
+                    .filter(entry -> entry.getValue() != null)
+                    .collect(toImmutableMap(Entry::getKey, Entry::getValue));
+            Map<ResourceGroup, Double> previousMemoryPoolFractions = snapshotMemoryPoolFractions();
             List<ResourceGroupSelector> selectors = buildSelectors(managerSpec);
+            List<ResourceGroupSelector> newSelectors;
             if (exactMatchSelectorEnabled) {
                 ImmutableList.Builder<ResourceGroupSelector> builder = ImmutableList.builder();
                 builder.add(new DbSourceExactMatchSelector(environment, dao));
                 builder.addAll(selectors);
-                this.selectors.set(builder.build());
+                newSelectors = builder.build();
             }
             else {
-                this.selectors.set(selectors);
+                newSelectors = selectors;
             }
 
-            configureChangedGroups(changedGroups);
-            disableDeletedGroups(deletedGroups);
+            this.cpuQuotaPeriod.set(managerSpec.getCpuQuotaPeriod());
+            this.physicalDataScanQuotaPeriod.set(managerSpec.getPhysicalDataScanQuotaPeriod());
+            try {
+                configureChangedGroups(changedGroups);
+                disableDeletedGroups(deletedGroups);
+            }
+            catch (RuntimeException | Error e) {
+                this.cpuQuotaPeriod.set(previousCpuQuotaPeriod);
+                this.physicalDataScanQuotaPeriod.set(previousPhysicalDataScanQuotaPeriod);
+                restoreMemoryPoolFractions(previousMemoryPoolFractions);
+                restoreConfiguredGroups(previousGroupStates, previousGroupSpecs);
+                throw e;
+            }
+
+            this.rootGroups.set(managerSpec.getRootGroups());
+            this.selectors.set(newSelectors);
 
             if (lastRefresh.get() > 0) {
                 for (ResourceGroup deleted : deletedGroups) {
@@ -402,13 +427,168 @@ public class DbResourceGroupConfigurationManager
 
     private synchronized void configureChangedGroups(Map<ResourceGroup, ResourceGroupSpec> changedGroups)
     {
-        for (Entry<ResourceGroup, ResourceGroupSpec> entry : changedGroups.entrySet()) {
+        List<Entry<ResourceGroup, ResourceGroupSpec>> orderedGroups = orderChangedGroups(changedGroups);
+        for (Entry<ResourceGroup, ResourceGroupSpec> entry : orderedGroups) {
             ResourceGroup group = entry.getKey();
             ResourceGroupSpec groupSpec = entry.getValue();
             synchronized (getRootGroup(group.getId())) {
-                configureGroup(group, groupSpec);
+                super.configureGroup(group, groupSpec);
             }
         }
+        for (Entry<ResourceGroup, ResourceGroupSpec> entry : orderedGroups) {
+            specsUsedToConfigureGroups.put(entry.getKey().getId(), entry.getValue());
+        }
+    }
+
+    private Map<ResourceGroup, ResourceGroupRuntimeState> snapshotConfiguredGroups()
+    {
+        Set<ResourceGroup> groups = configuredGroups.getAllTemplateToGroupsMappings().values().stream()
+                .flatMap(Set::stream)
+                .collect(toImmutableSet());
+        return groups.stream()
+                .collect(toImmutableMap(group -> group, ResourceGroupRuntimeState::capture));
+    }
+
+    private void restoreConfiguredGroups(
+            Map<ResourceGroup, ResourceGroupRuntimeState> previousStates,
+            Map<ResourceGroup, ResourceGroupSpec> previousSpecs)
+    {
+        if (!previousSpecs.isEmpty()) {
+            for (Entry<ResourceGroup, ResourceGroupSpec> entry : orderChangedGroups(previousSpecs)) {
+                ResourceGroup group = entry.getKey();
+                ResourceGroupSpec spec = entry.getValue();
+                if (spec.getSchedulingPolicy().isPresent()) {
+                    group.setSchedulingPolicy(spec.getSchedulingPolicy().get());
+                }
+                else {
+                    group.resetSchedulingPolicyToDefault();
+                }
+            }
+        }
+
+        for (Entry<ResourceGroup, ResourceGroupRuntimeState> entry : previousStates.entrySet()) {
+            ResourceGroup group = entry.getKey();
+            ResourceGroupRuntimeState state = entry.getValue();
+            group.setSchedulingWeight(state.schedulingWeight());
+            group.setSoftMemoryLimitBytes(state.softMemoryLimitBytes());
+            group.setMaxQueuedQueries(state.maxQueuedQueries());
+            group.setSoftConcurrencyLimit(state.softConcurrencyLimit());
+            group.setHardConcurrencyLimit(state.hardConcurrencyLimit());
+            group.setJmxExport(state.jmxExport());
+            group.setSoftCpuLimit(state.softCpuLimit());
+            group.setHardCpuLimit(state.hardCpuLimit());
+            group.setCpuQuotaGenerationMillisPerSecond(state.cpuQuotaGenerationMillisPerSecond());
+            group.setHardPhysicalDataScanLimitBytes(state.hardPhysicalDataScanLimitBytes());
+            group.setPhysicalDataScanQuotaGenerationBytesPerSecond(state.physicalDataScanQuotaGenerationBytesPerSecond());
+            group.setDisabled(state.disabled());
+        }
+    }
+
+    private List<Entry<ResourceGroup, ResourceGroupSpec>> orderChangedGroups(Map<ResourceGroup, ResourceGroupSpec> changedGroups)
+    {
+        List<Entry<ResourceGroup, ResourceGroupSpec>> entries = new ArrayList<>(changedGroups.entrySet());
+        Map<ResourceGroupId, Entry<ResourceGroup, ResourceGroupSpec>> entriesById = new HashMap<>();
+        for (Entry<ResourceGroup, ResourceGroupSpec> entry : entries) {
+            entriesById.put(entry.getKey().getId(), entry);
+        }
+
+        Map<ResourceGroupId, SchedulingPolicy> targetPolicies = new HashMap<>();
+        for (Entry<ResourceGroup, ResourceGroupSpec> entry : entries) {
+            getTargetSchedulingPolicy(entry.getKey().getId(), entriesById, targetPolicies);
+        }
+
+        List<Set<Integer>> successors = new ArrayList<>();
+        int[] predecessors = new int[entries.size()];
+        for (int index = 0; index < entries.size(); index++) {
+            successors.add(new HashSet<>());
+        }
+
+        for (int ancestorIndex = 0; ancestorIndex < entries.size(); ancestorIndex++) {
+            ResourceGroup ancestor = entries.get(ancestorIndex).getKey();
+            ResourceGroupId ancestorId = ancestor.getId();
+            SchedulingPolicy currentPolicy = ancestor.getSchedulingPolicy();
+            SchedulingPolicy targetPolicy = targetPolicies.get(ancestorId);
+            if (currentPolicy == targetPolicy) {
+                continue;
+            }
+
+            for (int descendantIndex = 0; descendantIndex < entries.size(); descendantIndex++) {
+                if (ancestorIndex == descendantIndex || !ancestorId.isAncestorOf(entries.get(descendantIndex).getKey().getId())) {
+                    continue;
+                }
+
+                int before;
+                int after;
+                if (targetPolicy == QUERY_PRIORITY) {
+                    // Configure descendants first so an old explicit non-priority policy can be removed
+                    // before the ancestor validates QUERY_PRIORITY inheritance.
+                    before = descendantIndex;
+                    after = ancestorIndex;
+                }
+                else {
+                    // Configure the ancestor first so inherited QUERY_PRIORITY policies are reset before
+                    // descendants resolve their new defaults.
+                    before = ancestorIndex;
+                    after = descendantIndex;
+                }
+                if (successors.get(before).add(after)) {
+                    predecessors[after]++;
+                }
+            }
+        }
+
+        PriorityQueue<Integer> ready = new PriorityQueue<>();
+        for (int index = 0; index < entries.size(); index++) {
+            if (predecessors[index] == 0) {
+                ready.add(index);
+            }
+        }
+
+        List<Entry<ResourceGroup, ResourceGroupSpec>> ordered = new ArrayList<>(entries.size());
+        while (!ready.isEmpty()) {
+            int index = ready.poll();
+            ordered.add(entries.get(index));
+            for (int successor : successors.get(index)) {
+                if (--predecessors[successor] == 0) {
+                    ready.add(successor);
+                }
+            }
+        }
+        checkState(ordered.size() == entries.size(), "Unable to order resource group configuration changes");
+        return ordered;
+    }
+
+    private SchedulingPolicy getTargetSchedulingPolicy(
+            ResourceGroupId groupId,
+            Map<ResourceGroupId, Entry<ResourceGroup, ResourceGroupSpec>> changedGroups,
+            Map<ResourceGroupId, SchedulingPolicy> targetPolicies)
+    {
+        SchedulingPolicy cached = targetPolicies.get(groupId);
+        if (cached != null) {
+            return cached;
+        }
+
+        Entry<ResourceGroup, ResourceGroupSpec> changedGroup = changedGroups.get(groupId);
+        SchedulingPolicy targetPolicy;
+        if (changedGroup != null && changedGroup.getValue().getSchedulingPolicy().isPresent()) {
+            targetPolicy = changedGroup.getValue().getSchedulingPolicy().get();
+        }
+        else {
+            Optional<ResourceGroupId> parentId = groupId.getParent();
+            if (parentId.isEmpty()) {
+                targetPolicy = FAIR;
+            }
+            else {
+                ResourceGroup parent = configuredGroups.get(parentId.get());
+                checkState(parent != null, "Parent resource group is not configured: %s", parentId.get());
+                SchedulingPolicy parentTargetPolicy = changedGroups.containsKey(parentId.get())
+                        ? getTargetSchedulingPolicy(parentId.get(), changedGroups, targetPolicies)
+                        : parent.getSchedulingPolicy();
+                targetPolicy = parentTargetPolicy == QUERY_PRIORITY ? QUERY_PRIORITY : FAIR;
+            }
+        }
+        targetPolicies.put(groupId, targetPolicy);
+        return targetPolicy;
     }
 
     private synchronized void disableDeletedGroups(Set<ResourceGroup> deletedGroups)
@@ -427,6 +607,38 @@ public class DbResourceGroupConfigurationManager
         }
         // GroupId is guaranteed to be in groups: it is added before the first call to this method in configure()
         return configuredGroups.get(groupId);
+    }
+
+    private record ResourceGroupRuntimeState(
+            long softMemoryLimitBytes,
+            java.time.Duration softCpuLimit,
+            java.time.Duration hardCpuLimit,
+            long cpuQuotaGenerationMillisPerSecond,
+            long hardPhysicalDataScanLimitBytes,
+            long physicalDataScanQuotaGenerationBytesPerSecond,
+            int softConcurrencyLimit,
+            int hardConcurrencyLimit,
+            int maxQueuedQueries,
+            int schedulingWeight,
+            boolean jmxExport,
+            boolean disabled)
+    {
+        private static ResourceGroupRuntimeState capture(ResourceGroup group)
+        {
+            return new ResourceGroupRuntimeState(
+                    group.getSoftMemoryLimitBytes(),
+                    group.getSoftCpuLimit(),
+                    group.getHardCpuLimit(),
+                    group.getCpuQuotaGenerationMillisPerSecond(),
+                    group.getHardPhysicalDataScanLimitBytes(),
+                    group.getPhysicalDataScanQuotaGenerationBytesPerSecond(),
+                    group.getSoftConcurrencyLimit(),
+                    group.getHardConcurrencyLimit(),
+                    group.getMaxQueuedQueries(),
+                    group.getSchedulingWeight(),
+                    group.getJmxExport(),
+                    group.isDisabled());
+        }
     }
 
     @Managed

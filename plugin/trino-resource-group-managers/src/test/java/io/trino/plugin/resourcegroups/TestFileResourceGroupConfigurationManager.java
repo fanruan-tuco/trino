@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.units.DataSize;
+import io.trino.execution.resourcegroups.InternalResourceGroup;
 import io.trino.spi.memory.MemoryPoolInfo;
 import io.trino.spi.resourcegroups.ResourceGroup;
 import io.trino.spi.resourcegroups.ResourceGroupId;
@@ -26,10 +27,12 @@ import io.trino.spi.session.ResourceEstimates;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
 import static com.google.common.io.Resources.getResource;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.DataSize.Unit.TERABYTE;
@@ -39,6 +42,7 @@ import static io.trino.plugin.resourcegroups.TestingResourceGroups.resourceGroup
 import static io.trino.plugin.resourcegroups.TestingResourceGroups.selectorSpec;
 import static io.trino.spi.resourcegroups.ResourceGroup.DEFAULT_SCHEDULING_WEIGHT;
 import static io.trino.spi.resourcegroups.SchedulingPolicy.FAIR;
+import static io.trino.spi.resourcegroups.SchedulingPolicy.QUERY_PRIORITY;
 import static io.trino.spi.resourcegroups.SchedulingPolicy.WEIGHTED;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -249,6 +253,103 @@ public class TestFileResourceGroupConfigurationManager
     }
 
     @Test
+    public void testReconfiguringSchedulingDefaults()
+    {
+        ResourceGroupId groupId = new ResourceGroupId("group");
+        SelectionContext<ResourceGroupIdTemplate> context = new SelectionContext<>(groupId, groupIdTemplate("group"));
+        TestingResourceGroup group = new TestingResourceGroup(groupId);
+        ImmutableList<TestingResourceGroups.SelectorSpecBuilder> selectors = ImmutableList.of(selectorSpec(groupIdTemplate("group")));
+
+        FileResourceGroupConfigurationManager configuredManager = new FileResourceGroupConfigurationManager(
+                _ -> {},
+                managerSpec(schedulingSpec("group", "weighted", 6), selectors));
+        configuredManager.configure(group, context);
+        assertThat(group.getSchedulingPolicy()).isEqualTo(WEIGHTED);
+        assertThat(group.getSchedulingWeight()).isEqualTo(6);
+
+        FileResourceGroupConfigurationManager policyDefaultManager = new FileResourceGroupConfigurationManager(
+                _ -> {},
+                managerSpec(schedulingSpec("group", null, 6), selectors));
+        policyDefaultManager.configure(group, context);
+        assertThat(group.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(group.getSchedulingWeight()).isEqualTo(6);
+
+        FileResourceGroupConfigurationManager weightDefaultManager = new FileResourceGroupConfigurationManager(
+                _ -> {},
+                managerSpec(schedulingSpec("group", "weighted", null), selectors));
+        weightDefaultManager.configure(group, context);
+        assertThat(group.getSchedulingPolicy()).isEqualTo(WEIGHTED);
+        assertThat(group.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+
+        FileResourceGroupConfigurationManager defaultManager = new FileResourceGroupConfigurationManager(
+                _ -> {},
+                managerSpec(schedulingSpec("group", null, null), selectors));
+        defaultManager.configure(group, context);
+        assertThat(group.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(group.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+    }
+
+    @Test
+    public void testReconfiguringQueryPriorityDefaultsAndExplicitBoundary()
+    {
+        ResourceGroupId rootId = new ResourceGroupId("root");
+        SelectionContext<ResourceGroupIdTemplate> rootContext = new SelectionContext<>(rootId, groupIdTemplate("root"));
+        ImmutableList<TestingResourceGroups.SelectorSpecBuilder> selectors = ImmutableList.of(selectorSpec(groupIdTemplate("root")));
+
+        ResourceGroupSpec initialRootSpec = schedulingSpec(
+                "root",
+                "query_priority",
+                null,
+                schedulingSpec("inherited", null, null, schedulingSpec("leaf", null, null)),
+                schedulingSpec("explicit", "query_priority", null, schedulingSpec("leaf", null, null)));
+        FileResourceGroupConfigurationManager initialManager = new FileResourceGroupConfigurationManager(
+                _ -> {},
+                managerSpec(initialRootSpec, selectors));
+
+        InternalResourceGroup root = new InternalResourceGroup("root", (_, _) -> {}, directExecutor());
+        initialManager.configure(root, rootContext);
+        InternalResourceGroup inherited = root.getOrCreateSubGroup("inherited");
+        initialManager.configure(inherited, new SelectionContext<>(inherited.getId(), groupIdTemplate("root.inherited")));
+        InternalResourceGroup inheritedLeaf = inherited.getOrCreateSubGroup("leaf");
+        initialManager.configure(inheritedLeaf, new SelectionContext<>(inheritedLeaf.getId(), groupIdTemplate("root.inherited.leaf")));
+
+        InternalResourceGroup explicit = root.getOrCreateSubGroup("explicit");
+        initialManager.configure(explicit, new SelectionContext<>(explicit.getId(), groupIdTemplate("root.explicit")));
+        InternalResourceGroup explicitLeaf = explicit.getOrCreateSubGroup("leaf");
+        initialManager.configure(explicitLeaf, new SelectionContext<>(explicitLeaf.getId(), groupIdTemplate("root.explicit.leaf")));
+
+        assertThat(root.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(inherited.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(inheritedLeaf.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(explicit.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(explicitLeaf.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+
+        ResourceGroupSpec updatedRootSpec = schedulingSpec(
+                "root",
+                null,
+                null,
+                schedulingSpec("inherited", null, null, schedulingSpec("leaf", null, null)),
+                schedulingSpec("explicit", "query_priority", null, schedulingSpec("leaf", null, null)));
+        FileResourceGroupConfigurationManager updatedManager = new FileResourceGroupConfigurationManager(
+                _ -> {},
+                managerSpec(updatedRootSpec, selectors));
+        updatedManager.configure(root, rootContext);
+        updatedManager.configure(inherited, new SelectionContext<>(inherited.getId(), groupIdTemplate("root.inherited")));
+        updatedManager.configure(explicit, new SelectionContext<>(explicit.getId(), groupIdTemplate("root.explicit")));
+        updatedManager.configure(inheritedLeaf, new SelectionContext<>(inheritedLeaf.getId(), groupIdTemplate("root.inherited.leaf")));
+        updatedManager.configure(explicitLeaf, new SelectionContext<>(explicitLeaf.getId(), groupIdTemplate("root.explicit.leaf")));
+
+        assertThat(root.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(inherited.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(inheritedLeaf.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(explicit.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(explicitLeaf.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(root.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+        assertThat(inherited.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+        assertThat(explicit.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+    }
+
+    @Test
     public void testExtractVariableConfiguration()
     {
         FileResourceGroupConfigurationManager manager = parse("resource_groups_config_extract_variable.json");
@@ -350,6 +451,24 @@ public class TestFileResourceGroupConfigurationManager
         return new FileResourceGroupConfigurationManager(
                 listener -> listener.accept(new MemoryPoolInfo(MEMORY_POOL_SIZE, 0, 0, ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of())),
                 config);
+    }
+
+    private static ResourceGroupSpec schedulingSpec(String name, String schedulingPolicy, Integer schedulingWeight, ResourceGroupSpec... subGroups)
+    {
+        return new ResourceGroupSpec(
+                new ResourceGroupNameTemplate(name),
+                Optional.of("100MB"),
+                10,
+                Optional.empty(),
+                Optional.of(10),
+                Optional.empty(),
+                Optional.ofNullable(schedulingPolicy),
+                Optional.ofNullable(schedulingWeight),
+                Optional.of(List.of(subGroups)),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
     }
 
     private static ManagerSpec parseManagerSpec(String fileName)

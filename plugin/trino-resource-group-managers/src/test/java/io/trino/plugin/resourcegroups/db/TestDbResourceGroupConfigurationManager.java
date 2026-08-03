@@ -31,22 +31,27 @@ import org.jdbi.v3.core.statement.UnableToExecuteStatementException;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.trino.spi.resourcegroups.ResourceGroup.DEFAULT_SCHEDULING_WEIGHT;
 import static io.trino.spi.resourcegroups.SchedulingPolicy.FAIR;
 import static io.trino.spi.resourcegroups.SchedulingPolicy.QUERY_PRIORITY;
 import static io.trino.spi.resourcegroups.SchedulingPolicy.WEIGHTED;
+import static io.trino.spi.resourcegroups.SchedulingPolicy.WEIGHTED_FAIR;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -247,6 +252,133 @@ public class TestDbResourceGroupConfigurationManager
         assertThat(global.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
     }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("schedulingPolicyAndWeightReconfigurationScenarios")
+    public void testSchedulingPolicyAndWeightAreReconfiguredIndependently(SchedulingPolicyAndWeightReconfigurationScenario scenario)
+    {
+        H2DaoProvider daoProvider = setup(scenario.databaseName());
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, scenario.initialPolicy(), scenario.initialWeight(), null, null, null, null, null, ENVIRONMENT);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
+        manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
+        assertThat(global.getSchedulingPolicy()).isEqualTo(scenario.initialRuntimePolicy());
+        assertThat(global.getSchedulingWeight()).isEqualTo(scenario.initialRuntimeWeight());
+
+        dao.updateResourceGroup(1, "global", "1MB", 1000, 100, 100, scenario.updatedPolicy(), scenario.updatedWeight(), null, null, null, null, null, ENVIRONMENT);
+        manager.load();
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(scenario.expectedPolicy());
+        assertThat(global.getSchedulingWeight()).isEqualTo(scenario.expectedWeight());
+    }
+
+    private static Stream<SchedulingPolicyAndWeightReconfigurationScenario> schedulingPolicyAndWeightReconfigurationScenarios()
+    {
+        return Stream.of(
+                reconfiguration("policy_removed_weight_retained", "weighted", 6, null, 6, WEIGHTED, 6, FAIR, 6),
+                reconfiguration("policy_retained_weight_removed", "weighted", 6, "weighted", null, WEIGHTED, 6, WEIGHTED, DEFAULT_SCHEDULING_WEIGHT),
+                reconfiguration("policy_and_weight_removed", "weighted", 6, null, null, WEIGHTED, 6, FAIR, DEFAULT_SCHEDULING_WEIGHT),
+                reconfiguration("fair_policy_weight_removed", "fair", 6, "fair", null, FAIR, 6, FAIR, DEFAULT_SCHEDULING_WEIGHT),
+                reconfiguration("weighted_fair_policy_removed", "weighted_fair", 6, null, 6, WEIGHTED_FAIR, 6, FAIR, 6),
+                reconfiguration("weighted_fair_policy_weight_removed", "weighted_fair", 6, "weighted_fair", null, WEIGHTED_FAIR, 6, WEIGHTED_FAIR, DEFAULT_SCHEDULING_WEIGHT),
+                reconfiguration("query_priority_policy_removed_weight_retained", "query_priority", 6, null, 6, QUERY_PRIORITY, 6, FAIR, 6),
+                reconfiguration("policy_absent_weight_removed", null, 6, null, null, FAIR, 6, FAIR, DEFAULT_SCHEDULING_WEIGHT),
+                reconfiguration("policy_present_weight_absent", "weighted", null, "weighted", null, WEIGHTED, DEFAULT_SCHEDULING_WEIGHT, WEIGHTED, DEFAULT_SCHEDULING_WEIGHT),
+                reconfiguration("defaults_added", null, null, "weighted", 6, FAIR, DEFAULT_SCHEDULING_WEIGHT, WEIGHTED, 6));
+    }
+
+    private static SchedulingPolicyAndWeightReconfigurationScenario reconfiguration(
+            String databaseName,
+            String initialPolicy,
+            Integer initialWeight,
+            String updatedPolicy,
+            Integer updatedWeight,
+            SchedulingPolicy initialRuntimePolicy,
+            int initialRuntimeWeight,
+            SchedulingPolicy expectedPolicy,
+            int expectedWeight)
+    {
+        return new SchedulingPolicyAndWeightReconfigurationScenario(
+                databaseName,
+                initialPolicy,
+                initialWeight,
+                updatedPolicy,
+                updatedWeight,
+                initialRuntimePolicy,
+                initialRuntimeWeight,
+                expectedPolicy,
+                expectedWeight);
+    }
+
+    private record SchedulingPolicyAndWeightReconfigurationScenario(
+            String databaseName,
+            String initialPolicy,
+            Integer initialWeight,
+            String updatedPolicy,
+            Integer updatedWeight,
+            SchedulingPolicy initialRuntimePolicy,
+            int initialRuntimeWeight,
+            SchedulingPolicy expectedPolicy,
+            int expectedWeight)
+    {
+        @Override
+        public String toString()
+        {
+            return databaseName;
+        }
+    }
+
+    @Test
+    public void testReconfiguringSubGroupSchedulingDefaultsIndependently()
+    {
+        H2DaoProvider daoProvider = setup("test_sub_group_scheduling_defaults");
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted_fair", null, null, null, null, null, null, ENVIRONMENT);
+        dao.insertResourceGroup(2, "sub", "1MB", 1000, 100, 100, "weighted_fair", 6, null, null, null, null, 1L, ENVIRONMENT);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
+        manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
+        InternalResourceGroup sub = global.getOrCreateSubGroup("sub");
+        manager.configure(sub, new SelectionContext<>(sub.getId(), new ResourceGroupIdTemplate("global.sub")));
+        assertThat(global.getSchedulingPolicy()).isEqualTo(WEIGHTED_FAIR);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(WEIGHTED_FAIR);
+        assertThat(sub.getSchedulingWeight()).isEqualTo(6);
+
+        // Removing only the policy restores the non-root default without changing the weight.
+        dao.updateResourceGroup(2, "sub", "1MB", 1000, 100, 100, null, 6, null, null, null, null, 1L, ENVIRONMENT);
+        manager.load();
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(WEIGHTED_FAIR);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(sub.getSchedulingWeight()).isEqualTo(6);
+
+        // Removing only the weight preserves the explicit policy and restores weight 1.
+        dao.updateResourceGroup(2, "sub", "1MB", 1000, 100, 100, "weighted_fair", null, null, null, null, null, 1L, ENVIRONMENT);
+        manager.load();
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(WEIGHTED_FAIR);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(WEIGHTED_FAIR);
+        assertThat(sub.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+
+        // Removing both values restores both defaults.
+        dao.updateResourceGroup(2, "sub", "1MB", 1000, 100, 100, null, null, null, null, null, null, 1L, ENVIRONMENT);
+        manager.load();
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(WEIGHTED_FAIR);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(sub.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+    }
+
     @Test
     public void testReconfiguringQueryPrioritySchedulingDefaults()
     {
@@ -257,6 +389,7 @@ public class TestDbResourceGroupConfigurationManager
         dao.createSelectorsTable();
         dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, null, ENVIRONMENT);
         dao.insertResourceGroup(2, "sub", "1MB", 1000, 100, 100, null, null, null, null, null, null, 1L, ENVIRONMENT);
+        dao.insertResourceGroup(3, "leaf", "1MB", 1000, 100, 100, null, null, null, null, null, null, 2L, ENVIRONMENT);
         dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
 
         DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
@@ -264,14 +397,600 @@ public class TestDbResourceGroupConfigurationManager
         manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
         InternalResourceGroup sub = global.getOrCreateSubGroup("sub");
         manager.configure(sub, new SelectionContext<>(sub.getId(), new ResourceGroupIdTemplate("global.sub")));
+        InternalResourceGroup leaf = sub.getOrCreateSubGroup("leaf");
+        manager.configure(leaf, new SelectionContext<>(leaf.getId(), new ResourceGroupIdTemplate("global.sub.leaf")));
 
         assertThat(global.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
         assertThat(sub.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(leaf.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
 
         dao.updateResourceGroup(1, "global", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
         manager.load();
 
         assertThat(global.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(leaf.getSchedulingPolicy()).isEqualTo(FAIR);
+    }
+
+    @Test
+    public void testReconfiguringQueryPriorityDoesNotResetExplicitChildren()
+    {
+        H2DaoProvider daoProvider = setup("test_query_priority_explicit_child_reconfig");
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, null, ENVIRONMENT);
+        dao.insertResourceGroup(2, "sub", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, 1L, ENVIRONMENT);
+        dao.insertResourceGroup(3, "leaf", "1MB", 1000, 100, 100, null, null, null, null, null, null, 2L, ENVIRONMENT);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
+        manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
+        InternalResourceGroup sub = global.getOrCreateSubGroup("sub");
+        manager.configure(sub, new SelectionContext<>(sub.getId(), new ResourceGroupIdTemplate("global.sub")));
+        InternalResourceGroup leaf = sub.getOrCreateSubGroup("leaf");
+        manager.configure(leaf, new SelectionContext<>(leaf.getId(), new ResourceGroupIdTemplate("global.sub.leaf")));
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(leaf.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+
+        dao.updateResourceGroup(1, "global", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        manager.load();
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(leaf.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+    }
+
+    @Test
+    public void testFailedPolicyReloadDoesNotPublishNewSelectors()
+    {
+        H2DaoProvider daoProvider = setup("test_failed_policy_reload");
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        insertTransitionGroup(dao, 1, "parent", "fair", null);
+        insertTransitionGroup(dao, 2, "child", "fair", 1L);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup parent = new InternalResourceGroup("parent", (_, _) -> {}, directExecutor());
+        manager.configure(parent, new SelectionContext<>(parent.getId(), new ResourceGroupIdTemplate("parent")));
+        InternalResourceGroup child = parent.getOrCreateSubGroup("child");
+        manager.configure(child, new SelectionContext<>(child.getId(), new ResourceGroupIdTemplate("parent.child")));
+
+        dao.updateResourceGroup(1, "parent", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, null, ENVIRONMENT);
+        dao.updateSelector(1, "changed", null, null, null, null, null, null, null, null, null, null, null, null, null);
+        manager.load();
+
+        assertThat(parent.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(child.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(((StaticSelector) manager.getSelectors().get(0)).getUserRegex()).isEmpty();
+    }
+
+    @Test
+    public void testFailedSchedulingReloadRestoresRuntimeConfiguration()
+    {
+        H2DaoProvider daoProvider = setup("test_failed_scheduling_reload");
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "fair", 6, null, null, null, null, null, ENVIRONMENT);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
+        manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
+        assertThat(global.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(global.getSchedulingWeight()).isEqualTo(6);
+
+        // The policy update is valid, but the weight is invalid. The failed reload must not leave
+        // the policy change applied, and the old spec must remain eligible for a later retry.
+        dao.updateResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", 0, null, null, null, null, null, ENVIRONMENT);
+        manager.load();
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(global.getSchedulingWeight()).isEqualTo(6);
+
+        dao.updateResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", 1, null, null, null, null, null, ENVIRONMENT);
+        manager.load();
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(WEIGHTED);
+        assertThat(global.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("inheritedQueryPriorityReconfigurationScenarios")
+    public void testReconfiguringParentQueryPriorityForNestedGroups(InheritedQueryPriorityReconfigurationScenario scenario)
+    {
+        H2DaoProvider daoProvider = setup(scenario.databaseName());
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, null, ENVIRONMENT);
+        dao.insertResourceGroup(2, "sub", "1MB", 1000, 100, 100, scenario.childPolicy(), null, null, null, null, null, 1L, ENVIRONMENT);
+        dao.insertResourceGroup(3, "leaf", "1MB", 1000, 100, 100, null, null, null, null, null, null, 2L, ENVIRONMENT);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
+        manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
+        InternalResourceGroup sub = global.getOrCreateSubGroup("sub");
+        manager.configure(sub, new SelectionContext<>(sub.getId(), new ResourceGroupIdTemplate("global.sub")));
+        InternalResourceGroup leaf = sub.getOrCreateSubGroup("leaf");
+        manager.configure(leaf, new SelectionContext<>(leaf.getId(), new ResourceGroupIdTemplate("global.sub.leaf")));
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(leaf.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+
+        dao.updateResourceGroup(1, "global", "1MB", 1000, 100, 100, scenario.updatedParentPolicy(), null, null, null, null, null, null, ENVIRONMENT);
+        manager.load();
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(scenario.expectedParentPolicy());
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(scenario.expectedChildPolicy());
+        assertThat(leaf.getSchedulingPolicy()).isEqualTo(scenario.expectedGrandchildPolicy());
+    }
+
+    private static Stream<InheritedQueryPriorityReconfigurationScenario> inheritedQueryPriorityReconfigurationScenarios()
+    {
+        return Stream.of(
+                inheritedScenario("inherited_chain_fair", null, null, FAIR, FAIR, FAIR),
+                inheritedScenario("inherited_chain_weighted", "weighted", null, WEIGHTED, FAIR, FAIR),
+                inheritedScenario("inherited_chain_weighted_fair", "weighted_fair", null, WEIGHTED_FAIR, FAIR, FAIR),
+                inheritedScenario("explicit_child_chain_fair", "fair", "query_priority", FAIR, QUERY_PRIORITY, QUERY_PRIORITY),
+                inheritedScenario("explicit_child_chain_weighted", "weighted", "query_priority", WEIGHTED, QUERY_PRIORITY, QUERY_PRIORITY),
+                inheritedScenario("explicit_child_chain_weighted_fair", "weighted_fair", "query_priority", WEIGHTED_FAIR, QUERY_PRIORITY, QUERY_PRIORITY),
+                inheritedScenario("explicit_child_chain_null", null, "query_priority", FAIR, QUERY_PRIORITY, QUERY_PRIORITY));
+    }
+
+    private static InheritedQueryPriorityReconfigurationScenario inheritedScenario(
+            String databaseName,
+            String updatedParentPolicy,
+            String childPolicy,
+            SchedulingPolicy expectedParentPolicy,
+            SchedulingPolicy expectedChildPolicy,
+            SchedulingPolicy expectedGrandchildPolicy)
+    {
+        return new InheritedQueryPriorityReconfigurationScenario(
+                databaseName,
+                updatedParentPolicy,
+                childPolicy,
+                expectedParentPolicy,
+                expectedChildPolicy,
+                expectedGrandchildPolicy);
+    }
+
+    private record InheritedQueryPriorityReconfigurationScenario(
+            String databaseName,
+            String updatedParentPolicy,
+            String childPolicy,
+            SchedulingPolicy expectedParentPolicy,
+            SchedulingPolicy expectedChildPolicy,
+            SchedulingPolicy expectedGrandchildPolicy)
+    {
+        @Override
+        public String toString()
+        {
+            return databaseName;
+        }
+    }
+
+    @Test
+    public void testRemovingExplicitQueryPriorityPolicyRestoresDefault()
+    {
+        H2DaoProvider daoProvider = setup("test_explicit_query_priority_removal");
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", null, null, null, null, null, null, ENVIRONMENT);
+        dao.insertResourceGroup(2, "sub", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, 1L, ENVIRONMENT);
+        dao.insertResourceGroup(3, "leaf", "1MB", 1000, 100, 100, null, null, null, null, null, null, 2L, ENVIRONMENT);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
+        manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
+        InternalResourceGroup sub = global.getOrCreateSubGroup("sub");
+        manager.configure(sub, new SelectionContext<>(sub.getId(), new ResourceGroupIdTemplate("global.sub")));
+        InternalResourceGroup leaf = sub.getOrCreateSubGroup("leaf");
+        manager.configure(leaf, new SelectionContext<>(leaf.getId(), new ResourceGroupIdTemplate("global.sub.leaf")));
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(WEIGHTED);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(leaf.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+
+        dao.updateResourceGroup(2, "sub", "1MB", 1000, 100, 100, null, null, null, null, null, null, 1L, ENVIRONMENT);
+        manager.load();
+
+        assertThat(global.getSchedulingPolicy()).isEqualTo(WEIGHTED);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(leaf.getSchedulingPolicy()).isEqualTo(FAIR);
+    }
+
+    @Test
+    public void testRemovingExplicitQueryPriorityPolicyRestoresInheritance()
+    {
+        H2DaoProvider daoProvider = setup("test_explicit_query_priority_inheritance_removal");
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, null, ENVIRONMENT);
+        dao.insertResourceGroup(2, "sub", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, 1L, ENVIRONMENT);
+        dao.insertResourceGroup(3, "leaf", "1MB", 1000, 100, 100, null, null, null, null, null, null, 2L, ENVIRONMENT);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
+        manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
+        InternalResourceGroup sub = global.getOrCreateSubGroup("sub");
+        manager.configure(sub, new SelectionContext<>(sub.getId(), new ResourceGroupIdTemplate("global.sub")));
+        InternalResourceGroup leaf = sub.getOrCreateSubGroup("leaf");
+        manager.configure(leaf, new SelectionContext<>(leaf.getId(), new ResourceGroupIdTemplate("global.sub.leaf")));
+
+        dao.updateResourceGroup(2, "sub", "1MB", 1000, 100, 100, null, null, null, null, null, null, 1L, ENVIRONMENT);
+        manager.load();
+        assertThat(global.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(leaf.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+
+        dao.updateResourceGroup(1, "global", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        manager.load();
+        assertThat(global.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(leaf.getSchedulingPolicy()).isEqualTo(FAIR);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databaseParentChildPolicyTransitionScenarios")
+    public void testDatabaseParentChildPolicyTransitionScenarios(DatabaseParentChildPolicyTransitionScenario scenario)
+    {
+        H2DaoProvider daoProvider = setup(scenario.databaseName());
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        insertTransitionGroup(dao, 1, "parent", scenario.originalParentPolicy(), null);
+        insertTransitionGroup(dao, 2, "child", scenario.originalChildPolicy(), 1L);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup parent = new InternalResourceGroup("parent", (_, _) -> {}, directExecutor());
+        manager.configure(parent, new SelectionContext<>(parent.getId(), new ResourceGroupIdTemplate("parent")));
+        InternalResourceGroup child = parent.getOrCreateSubGroup("child");
+
+        if (!scenario.valid()) {
+            child.setMaxQueuedQueries(7);
+            child.setHardConcurrencyLimit(3);
+            child.setSchedulingWeight(9);
+            assertThatThrownBy(() -> manager.configure(child, new SelectionContext<>(child.getId(), new ResourceGroupIdTemplate("parent.child"))))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Parent of");
+            assertThat(child.getMaxQueuedQueries()).isEqualTo(7);
+            assertThat(child.getHardConcurrencyLimit()).isEqualTo(3);
+            assertThat(child.getSchedulingWeight()).isEqualTo(9);
+            return;
+        }
+
+        manager.configure(child, new SelectionContext<>(child.getId(), new ResourceGroupIdTemplate("parent.child")));
+        assertThat(parent.getSchedulingPolicy()).isEqualTo(scenario.expectedParentPolicyBeforeChange());
+        assertThat(child.getSchedulingPolicy()).isEqualTo(scenario.expectedChildPolicyBeforeChange());
+        assertThat(parent.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+        assertThat(child.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+
+        switch (scenario.change()) {
+            case PARENT -> updateTransitionGroup(dao, 1, "parent", null, null);
+            case CHILD -> updateTransitionGroup(dao, 2, "child", null, 1L);
+            case NONE -> { }
+        }
+        manager.load();
+
+        assertThat(parent.getSchedulingPolicy()).isEqualTo(scenario.expectedParentPolicyAfterChange());
+        assertThat(child.getSchedulingPolicy()).isEqualTo(scenario.expectedChildPolicyAfterChange());
+        assertThat(parent.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+        assertThat(child.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+    }
+
+    @Test
+    public void testReloadingParentAndChildToQueryPriorityUsesTargetConfiguration()
+    {
+        H2DaoProvider daoProvider = setup("test_parent_child_query_priority_reload");
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        insertTransitionGroup(dao, 1, "parent", "fair", null);
+        insertTransitionGroup(dao, 2, "child", "fair", 1L);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup parent = new InternalResourceGroup("parent", (_, _) -> {}, directExecutor());
+        manager.configure(parent, new SelectionContext<>(parent.getId(), new ResourceGroupIdTemplate("parent")));
+        InternalResourceGroup child = parent.getOrCreateSubGroup("child");
+        manager.configure(child, new SelectionContext<>(child.getId(), new ResourceGroupIdTemplate("parent.child")));
+
+        dao.updateResourceGroup(1, "parent", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, null, ENVIRONMENT);
+        dao.updateResourceGroup(2, "child", "1MB", 1000, 100, 100, null, null, null, null, null, null, 1L, ENVIRONMENT);
+        manager.load();
+
+        assertThat(parent.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(child.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+    }
+
+    @Test
+    public void testReloadingParentAndExplicitChildToQueryPriorityUsesTargetConfiguration()
+    {
+        H2DaoProvider daoProvider = setup("test_parent_explicit_child_query_priority_reload");
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        insertTransitionGroup(dao, 1, "parent", "fair", null);
+        insertTransitionGroup(dao, 2, "child", "fair", 1L);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup parent = new InternalResourceGroup("parent", (_, _) -> {}, directExecutor());
+        manager.configure(parent, new SelectionContext<>(parent.getId(), new ResourceGroupIdTemplate("parent")));
+        InternalResourceGroup child = parent.getOrCreateSubGroup("child");
+        manager.configure(child, new SelectionContext<>(child.getId(), new ResourceGroupIdTemplate("parent.child")));
+
+        // Both records change in one reload. The explicit child must be configured before the
+        // parent validates the target QUERY_PRIORITY hierarchy.
+        dao.updateResourceGroup(1, "parent", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, null, ENVIRONMENT);
+        dao.updateResourceGroup(2, "child", "1MB", 999, 100, 100, "query_priority", null, null, null, null, null, 1L, ENVIRONMENT);
+        manager.load();
+
+        assertThat(parent.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(child.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+    }
+
+    @Test
+    public void testReloadingParentAndChildAwayFromQueryPriorityUsesTargetConfiguration()
+    {
+        H2DaoProvider daoProvider = setup("test_parent_child_query_priority_removal_reload");
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        insertTransitionGroup(dao, 1, "parent", "query_priority", null);
+        insertTransitionGroup(dao, 2, "child", "query_priority", 1L);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup parent = new InternalResourceGroup("parent", (_, _) -> {}, directExecutor());
+        manager.configure(parent, new SelectionContext<>(parent.getId(), new ResourceGroupIdTemplate("parent")));
+        InternalResourceGroup child = parent.getOrCreateSubGroup("child");
+        manager.configure(child, new SelectionContext<>(child.getId(), new ResourceGroupIdTemplate("parent.child")));
+
+        dao.updateResourceGroup(1, "parent", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        dao.updateResourceGroup(2, "child", "1MB", 1000, 100, 100, null, null, null, null, null, null, 1L, ENVIRONMENT);
+        manager.load();
+
+        assertThat(parent.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(child.getSchedulingPolicy()).isEqualTo(FAIR);
+    }
+
+    @Test
+    public void testReloadingParentAndExplicitChildAwayFromQueryPriorityPreservesChild()
+    {
+        H2DaoProvider daoProvider = setup("test_parent_explicit_child_query_priority_removal_reload");
+        H2ResourceGroupsDao dao = daoProvider.get();
+        dao.createResourceGroupsGlobalPropertiesTable();
+        dao.createResourceGroupsTable();
+        dao.createSelectorsTable();
+        insertTransitionGroup(dao, 1, "parent", "query_priority", null);
+        insertTransitionGroup(dao, 2, "child", "query_priority", 1L);
+        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+
+        DbResourceGroupConfigurationManager manager = new DbResourceGroupConfigurationManager(_ -> {}, new DbResourceGroupConfig(), daoProvider.get(), ENVIRONMENT);
+        InternalResourceGroup parent = new InternalResourceGroup("parent", (_, _) -> {}, directExecutor());
+        manager.configure(parent, new SelectionContext<>(parent.getId(), new ResourceGroupIdTemplate("parent")));
+        InternalResourceGroup child = parent.getOrCreateSubGroup("child");
+        manager.configure(child, new SelectionContext<>(child.getId(), new ResourceGroupIdTemplate("parent.child")));
+
+        // Removing the parent's policy must not reset the explicitly configured child, even when
+        // the child record is included in the same reload.
+        dao.updateResourceGroup(1, "parent", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        dao.updateResourceGroup(2, "child", "1MB", 999, 100, 100, "query_priority", null, null, null, null, null, 1L, ENVIRONMENT);
+        manager.load();
+
+        assertThat(parent.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(child.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+    }
+
+    private static Stream<DatabaseParentChildPolicyTransitionScenario> databaseParentChildPolicyTransitionScenarios()
+    {
+        List<DatabaseParentChildPolicyTransitionScenario> scenarios = new ArrayList<>();
+        for (SchedulingPolicy nonPriorityParentPolicy : nonPrioritySchedulingPolicies()) {
+            String parentPolicy = nonPriorityParentPolicy.name().toLowerCase(Locale.ENGLISH);
+            for (SchedulingPolicy nonPriorityChildPolicy : nonPrioritySchedulingPolicies()) {
+                String childPolicy = nonPriorityChildPolicy.name().toLowerCase(Locale.ENGLISH);
+                scenarios.add(transition(
+                        "nonpriority_" + parentPolicy + "_" + childPolicy + "_parent",
+                        "NonPriority/NonPriority; A -> NULL (" + parentPolicy + "/" + childPolicy + ")",
+                        parentPolicy,
+                        childPolicy,
+                        TransitionChange.PARENT,
+                        nonPriorityParentPolicy,
+                        nonPriorityChildPolicy,
+                        FAIR,
+                        nonPriorityChildPolicy,
+                        true));
+            }
+            scenarios.add(transition(
+                    "nonpriority_" + parentPolicy + "_priority_parent",
+                    "NonPriority/Priority; A -> NULL (" + parentPolicy + ")",
+                    parentPolicy,
+                    "query_priority",
+                    TransitionChange.PARENT,
+                    nonPriorityParentPolicy,
+                    QUERY_PRIORITY,
+                    FAIR,
+                    QUERY_PRIORITY,
+                    true));
+            scenarios.add(transition(
+                    "nonpriority_" + parentPolicy + "_null_parent",
+                    "NonPriority/NULL; A -> NULL (" + parentPolicy + ")",
+                    parentPolicy,
+                    null,
+                    TransitionChange.PARENT,
+                    nonPriorityParentPolicy,
+                    FAIR,
+                    FAIR,
+                    FAIR,
+                    true));
+            scenarios.add(transition(
+                    "priority_" + parentPolicy + "_parent_invalid",
+                    "Priority/NonPriority; A -> NULL (" + parentPolicy + ")",
+                    "query_priority",
+                    parentPolicy,
+                    TransitionChange.PARENT,
+                    null,
+                    null,
+                    null,
+                    null,
+                    false));
+            for (SchedulingPolicy nonPriorityChildPolicy : nonPrioritySchedulingPolicies()) {
+                String childPolicy = nonPriorityChildPolicy.name().toLowerCase(Locale.ENGLISH);
+                scenarios.add(transition(
+                        "nonpriority_" + parentPolicy + "_" + childPolicy + "_child",
+                        "NonPriority/NonPriority; B -> NULL (" + parentPolicy + "/" + childPolicy + ")",
+                        parentPolicy,
+                        childPolicy,
+                        TransitionChange.CHILD,
+                        nonPriorityParentPolicy,
+                        nonPriorityChildPolicy,
+                        nonPriorityParentPolicy,
+                        FAIR,
+                        true));
+            }
+            scenarios.add(transition(
+                    "nonpriority_" + parentPolicy + "_priority_child",
+                    "NonPriority/Priority; B -> NULL (" + parentPolicy + ")",
+                    parentPolicy,
+                    "query_priority",
+                    TransitionChange.CHILD,
+                    nonPriorityParentPolicy,
+                    QUERY_PRIORITY,
+                    nonPriorityParentPolicy,
+                    FAIR,
+                    true));
+            scenarios.add(transition(
+                    "nonpriority_" + parentPolicy + "_null_child",
+                    "NonPriority/NULL; B remains NULL (" + parentPolicy + ")",
+                    parentPolicy,
+                    null,
+                    TransitionChange.NONE,
+                    nonPriorityParentPolicy,
+                    FAIR,
+                    nonPriorityParentPolicy,
+                    FAIR,
+                    true));
+            scenarios.add(transition(
+                    "priority_" + parentPolicy + "_child_invalid",
+                    "Priority/NonPriority; B -> NULL (" + parentPolicy + ")",
+                    "query_priority",
+                    parentPolicy,
+                    TransitionChange.CHILD,
+                    null,
+                    null,
+                    null,
+                    null,
+                    false));
+            scenarios.add(transition(
+                    "null_" + parentPolicy + "_child",
+                    "NULL/NonPriority; B -> NULL (" + parentPolicy + ")",
+                    null,
+                    parentPolicy,
+                    TransitionChange.CHILD,
+                    FAIR,
+                    nonPriorityParentPolicy,
+                    FAIR,
+                    FAIR,
+                    true));
+        }
+        scenarios.add(transition("priority_priority_parent", "Priority/Priority; A -> NULL", "query_priority", "query_priority", TransitionChange.PARENT, QUERY_PRIORITY, QUERY_PRIORITY, FAIR, QUERY_PRIORITY, true));
+        scenarios.add(transition("priority_null_parent", "Priority/NULL; A -> NULL", "query_priority", null, TransitionChange.PARENT, QUERY_PRIORITY, QUERY_PRIORITY, FAIR, FAIR, true));
+        scenarios.add(transition("priority_priority_child", "Priority/Priority; B -> NULL", "query_priority", "query_priority", TransitionChange.CHILD, QUERY_PRIORITY, QUERY_PRIORITY, QUERY_PRIORITY, QUERY_PRIORITY, true));
+        scenarios.add(transition("priority_null_child", "Priority/NULL; B remains NULL", "query_priority", null, TransitionChange.NONE, QUERY_PRIORITY, QUERY_PRIORITY, QUERY_PRIORITY, QUERY_PRIORITY, true));
+        scenarios.add(transition("null_priority_child", "NULL/Priority; B -> NULL", null, "query_priority", TransitionChange.CHILD, FAIR, QUERY_PRIORITY, FAIR, FAIR, true));
+        scenarios.add(transition("null_null_child", "NULL/NULL; B remains NULL", null, null, TransitionChange.NONE, FAIR, FAIR, FAIR, FAIR, true));
+        return scenarios.stream();
+    }
+
+    private static List<SchedulingPolicy> nonPrioritySchedulingPolicies()
+    {
+        return List.of(FAIR, WEIGHTED, WEIGHTED_FAIR);
+    }
+
+    private static DatabaseParentChildPolicyTransitionScenario transition(
+            String databaseName,
+            String name,
+            String originalParentPolicy,
+            String originalChildPolicy,
+            TransitionChange change,
+            SchedulingPolicy expectedParentPolicyBeforeChange,
+            SchedulingPolicy expectedChildPolicyBeforeChange,
+            SchedulingPolicy expectedParentPolicyAfterChange,
+            SchedulingPolicy expectedChildPolicyAfterChange,
+            boolean valid)
+    {
+        return new DatabaseParentChildPolicyTransitionScenario(
+                databaseName,
+                name,
+                originalParentPolicy,
+                originalChildPolicy,
+                change,
+                expectedParentPolicyBeforeChange,
+                expectedChildPolicyBeforeChange,
+                expectedParentPolicyAfterChange,
+                expectedChildPolicyAfterChange,
+                valid);
+    }
+
+    private static void insertTransitionGroup(H2ResourceGroupsDao dao, long id, String name, String schedulingPolicy, Long parent)
+    {
+        dao.insertResourceGroup(id, name, "1MB", 1000, 100, 100, schedulingPolicy, null, null, null, null, null, parent, ENVIRONMENT);
+    }
+
+    private static void updateTransitionGroup(H2ResourceGroupsDao dao, long id, String name, String schedulingPolicy, Long parent)
+    {
+        dao.updateResourceGroup(id, name, "1MB", 1000, 100, 100, schedulingPolicy, null, null, null, null, null, parent, ENVIRONMENT);
+    }
+
+    private enum TransitionChange
+    {
+        PARENT,
+        CHILD,
+        NONE
+    }
+
+    private record DatabaseParentChildPolicyTransitionScenario(
+            String databaseName,
+            String name,
+            String originalParentPolicy,
+            String originalChildPolicy,
+            TransitionChange change,
+            SchedulingPolicy expectedParentPolicyBeforeChange,
+            SchedulingPolicy expectedChildPolicyBeforeChange,
+            SchedulingPolicy expectedParentPolicyAfterChange,
+            SchedulingPolicy expectedChildPolicyAfterChange,
+            boolean valid)
+    {
+        @Override
+        public String toString()
+        {
+            return name;
+        }
     }
 
     @Test

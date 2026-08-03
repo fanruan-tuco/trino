@@ -39,8 +39,6 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verifyNotNull;
 import static io.trino.spi.StandardErrorCode.INVALID_RESOURCE_GROUP;
 import static io.trino.spi.resourcegroups.ResourceGroup.DEFAULT_SCHEDULING_WEIGHT;
-import static io.trino.spi.resourcegroups.SchedulingPolicy.FAIR;
-import static io.trino.spi.resourcegroups.SchedulingPolicy.QUERY_PRIORITY;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
 import static java.util.function.Predicate.isEqual;
@@ -58,6 +56,21 @@ public abstract class AbstractResourceConfigurationManager
     protected abstract Optional<Duration> getPhysicalDataScanQuotaPeriod();
 
     protected abstract List<ResourceGroupSpec> getRootGroups();
+
+    protected Map<ResourceGroup, Double> snapshotMemoryPoolFractions()
+    {
+        synchronized (memoryPoolFraction) {
+            return new HashMap<>(memoryPoolFraction);
+        }
+    }
+
+    protected void restoreMemoryPoolFractions(Map<ResourceGroup, Double> previousFractions)
+    {
+        synchronized (memoryPoolFraction) {
+            memoryPoolFraction.clear();
+            memoryPoolFraction.putAll(previousFractions);
+        }
+    }
 
     protected void validateRootGroups(ManagerSpec managerSpec)
     {
@@ -202,6 +215,17 @@ public abstract class AbstractResourceConfigurationManager
     @SuppressWarnings("NumericCastThatLosesPrecision")
     protected void configureGroup(ResourceGroup group, ResourceGroupSpec match)
     {
+        // Apply the policy first. InternalResourceGroup validates query-priority inheritance
+        // before mutating the scheduling queues, so an invalid parent/child policy transition
+        // must not be preceded by unrelated runtime changes.
+        if (match.getSchedulingPolicy().isPresent()) {
+            group.setSchedulingPolicy(match.getSchedulingPolicy().get());
+        }
+        else {
+            group.resetSchedulingPolicyToDefault();
+        }
+        group.setSchedulingWeight(match.getSchedulingWeight().orElse(DEFAULT_SCHEDULING_WEIGHT));
+
         if (match.getSoftMemoryLimit().isPresent()) {
             synchronized (memoryPoolFraction) {
                 memoryPoolFraction.remove(group);
@@ -218,14 +242,6 @@ public abstract class AbstractResourceConfigurationManager
         group.setMaxQueuedQueries(match.getMaxQueued());
         group.setSoftConcurrencyLimit(match.getSoftConcurrencyLimit().orElse(match.getHardConcurrencyLimit()));
         group.setHardConcurrencyLimit(match.getHardConcurrencyLimit());
-        if (match.getSchedulingPolicy().isPresent()) {
-            group.setSchedulingPolicy(match.getSchedulingPolicy().get());
-        }
-        else if (group.getSchedulingPolicy() != QUERY_PRIORITY || group.getId().getParent().isEmpty()) {
-            // A child of a query-priority group inherits that policy, so do not apply the default policy here.
-            group.setSchedulingPolicy(FAIR);
-        }
-        group.setSchedulingWeight(match.getSchedulingWeight().orElse(DEFAULT_SCHEDULING_WEIGHT));
         match.getJmxExport().filter(isEqual(group.getJmxExport()).negate()).ifPresent(group::setJmxExport);
         match.getSoftCpuLimit().map(Duration::toMillis).map(java.time.Duration::ofMillis).ifPresent(group::setSoftCpuLimit);
         match.getHardCpuLimit().map(Duration::toMillis).map(java.time.Duration::ofMillis).ifPresent(group::setHardCpuLimit);

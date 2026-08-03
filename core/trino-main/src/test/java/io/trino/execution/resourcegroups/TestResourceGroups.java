@@ -19,9 +19,12 @@ import io.trino.execution.MockManagedQueryExecution;
 import io.trino.execution.MockManagedQueryExecution.MockManagedQueryExecutionBuilder;
 import io.trino.server.QueryStateInfo;
 import io.trino.server.ResourceGroupInfo;
+import io.trino.spi.resourcegroups.SchedulingPolicy;
 import org.apache.commons.math3.distribution.BinomialDistribution;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -42,6 +45,7 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.execution.QueryState.FAILED;
 import static io.trino.execution.QueryState.QUEUED;
 import static io.trino.execution.QueryState.RUNNING;
+import static io.trino.spi.resourcegroups.ResourceGroup.DEFAULT_SCHEDULING_WEIGHT;
 import static io.trino.spi.resourcegroups.ResourceGroupState.CAN_QUEUE;
 import static io.trino.spi.resourcegroups.ResourceGroupState.CAN_RUN;
 import static io.trino.spi.resourcegroups.SchedulingPolicy.FAIR;
@@ -50,6 +54,7 @@ import static io.trino.spi.resourcegroups.SchedulingPolicy.WEIGHTED;
 import static io.trino.spi.resourcegroups.SchedulingPolicy.WEIGHTED_FAIR;
 import static java.util.Collections.reverse;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestResourceGroups
 {
@@ -166,14 +171,404 @@ public class TestResourceGroups
         assertThat(root.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
         assertThat(root.getOrCreateSubGroup("1").getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
         assertThat(root.getOrCreateSubGroup("2").getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
-        InternalResourceGroup nested = root.getOrCreateSubGroup("1").getOrCreateSubGroup("nested");
-        assertThat(nested.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
 
         root.setSchedulingPolicy(FAIR);
-        assertThat(root.getSchedulingPolicy()).isEqualTo(FAIR);
         assertThat(root.getOrCreateSubGroup("1").getSchedulingPolicy()).isEqualTo(FAIR);
         assertThat(root.getOrCreateSubGroup("2").getSchedulingPolicy()).isEqualTo(FAIR);
-        assertThat(nested.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(root.getOrCreateSubGroup("1").getQueuedQueries()).isEqualTo(2);
+        assertThat(root.getOrCreateSubGroup("2").getQueuedQueries()).isEqualTo(1);
+    }
+
+    @Test
+    public void testSchedulingDefaults()
+    {
+        InternalResourceGroup root = new InternalResourceGroup("root", (_, _) -> {}, directExecutor());
+        InternalResourceGroup child = root.getOrCreateSubGroup("child");
+
+        assertThat(root.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(root.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+        assertThat(child.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(child.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
+    }
+
+    @Test
+    public void testQueryPrioritySchedulingPolicyInheritance()
+    {
+        InternalResourceGroup inheritedRoot = new InternalResourceGroup("inherited_root", (_, _) -> {}, directExecutor());
+        InternalResourceGroup inheritedChild = inheritedRoot.getOrCreateSubGroup("child");
+        InternalResourceGroup inheritedGrandchild = inheritedChild.getOrCreateSubGroup("grandchild");
+        InternalResourceGroup explicitSibling = inheritedRoot.getOrCreateSubGroup("explicit_sibling");
+
+        inheritedRoot.setSchedulingPolicy(QUERY_PRIORITY);
+        assertThat(inheritedChild.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(inheritedGrandchild.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        explicitSibling.setSchedulingPolicy(QUERY_PRIORITY);
+
+        inheritedRoot.setSchedulingPolicy(FAIR);
+        assertThat(inheritedChild.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(inheritedGrandchild.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(explicitSibling.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+
+        inheritedRoot.setSchedulingPolicy(QUERY_PRIORITY);
+        assertThat(inheritedChild.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(inheritedGrandchild.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(explicitSibling.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+
+        InternalResourceGroup explicitRoot = new InternalResourceGroup("explicit_root", (_, _) -> {}, directExecutor());
+        InternalResourceGroup explicitChild = explicitRoot.getOrCreateSubGroup("child");
+        InternalResourceGroup explicitGrandchild = explicitChild.getOrCreateSubGroup("grandchild");
+        explicitRoot.setSchedulingPolicy(QUERY_PRIORITY);
+        explicitChild.setSchedulingPolicy(QUERY_PRIORITY);
+
+        explicitRoot.setSchedulingPolicy(FAIR);
+        assertThat(explicitChild.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(explicitGrandchild.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+
+        InternalResourceGroup explicitGrandchildRoot = new InternalResourceGroup("explicit_grandchild_root", (_, _) -> {}, directExecutor());
+        InternalResourceGroup inheritedParent = explicitGrandchildRoot.getOrCreateSubGroup("parent");
+        InternalResourceGroup explicitLeaf = inheritedParent.getOrCreateSubGroup("grandchild");
+        explicitLeaf.setSchedulingPolicy(QUERY_PRIORITY);
+        explicitGrandchildRoot.setSchedulingPolicy(QUERY_PRIORITY);
+
+        explicitGrandchildRoot.setSchedulingPolicy(FAIR);
+        assertThat(inheritedParent.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(explicitLeaf.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+
+        InternalResourceGroup resetRoot = new InternalResourceGroup("reset_root", (_, _) -> {}, directExecutor());
+        InternalResourceGroup resetChild = resetRoot.getOrCreateSubGroup("child");
+        InternalResourceGroup resetGrandchild = resetChild.getOrCreateSubGroup("grandchild");
+        resetRoot.setSchedulingPolicy(QUERY_PRIORITY);
+        resetChild.setSchedulingPolicy(QUERY_PRIORITY);
+        resetChild.resetSchedulingPolicyToDefault();
+        assertThat(resetChild.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+
+        resetRoot.setSchedulingPolicy(FAIR);
+        assertThat(resetChild.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(resetGrandchild.getSchedulingPolicy()).isEqualTo(FAIR);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("parentChildPolicyTransitionScenarios")
+    public void testParentChildPolicyTransitionScenarios(ParentChildPolicyTransitionScenario scenario)
+    {
+        InternalResourceGroup parent = new InternalResourceGroup("parent", (_, _) -> {}, directExecutor());
+        InternalResourceGroup child = parent.getOrCreateSubGroup("child");
+
+        configureSchedulingPolicy(parent, scenario.originalParentPolicy());
+        if (scenario.valid()) {
+            configureSchedulingPolicy(child, scenario.originalChildPolicy());
+            assertThat(parent.getSchedulingPolicy()).isEqualTo(scenario.expectedParentPolicyBeforeChange());
+            assertThat(child.getSchedulingPolicy()).isEqualTo(scenario.expectedChildPolicyBeforeChange());
+
+            switch (scenario.change()) {
+                case PARENT -> configureSchedulingPolicy(parent, Optional.empty());
+                case CHILD -> configureSchedulingPolicy(child, Optional.empty());
+                case NONE -> { }
+            }
+
+            assertThat(parent.getSchedulingPolicy()).isEqualTo(scenario.expectedParentPolicyAfterChange());
+            assertThat(child.getSchedulingPolicy()).isEqualTo(scenario.expectedChildPolicyAfterChange());
+        }
+        else {
+            assertThatThrownBy(() -> configureSchedulingPolicy(child, scenario.originalChildPolicy()))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Parent of");
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("nonPriorityPolicies")
+    public void testInheritedQueryPriorityResetForEveryNonPriorityPolicy(SchedulingPolicy nonPriorityPolicy)
+    {
+        InternalResourceGroup inheritedRoot = new InternalResourceGroup("inherited_root", (_, _) -> {}, directExecutor());
+        InternalResourceGroup inheritedChild = inheritedRoot.getOrCreateSubGroup("child");
+        InternalResourceGroup inheritedGrandchild = inheritedChild.getOrCreateSubGroup("grandchild");
+        inheritedRoot.setSchedulingPolicy(QUERY_PRIORITY);
+
+        inheritedRoot.setSchedulingPolicy(nonPriorityPolicy);
+
+        assertThat(inheritedRoot.getSchedulingPolicy()).isEqualTo(nonPriorityPolicy);
+        assertThat(inheritedChild.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(inheritedGrandchild.getSchedulingPolicy()).isEqualTo(FAIR);
+
+        InternalResourceGroup explicitRoot = new InternalResourceGroup("explicit_root", (_, _) -> {}, directExecutor());
+        InternalResourceGroup explicitChild = explicitRoot.getOrCreateSubGroup("child");
+        InternalResourceGroup explicitGrandchild = explicitChild.getOrCreateSubGroup("grandchild");
+        explicitRoot.setSchedulingPolicy(QUERY_PRIORITY);
+        explicitChild.setSchedulingPolicy(QUERY_PRIORITY);
+
+        explicitRoot.setSchedulingPolicy(nonPriorityPolicy);
+
+        assertThat(explicitRoot.getSchedulingPolicy()).isEqualTo(nonPriorityPolicy);
+        assertThat(explicitChild.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+        assertThat(explicitGrandchild.getSchedulingPolicy()).isEqualTo(QUERY_PRIORITY);
+    }
+
+    @Test
+    public void testWeightedFairSchedulingWeightUpdateRefreshesParentQueue()
+    {
+        InternalResourceGroup root = new InternalResourceGroup("root", (_, _) -> {}, directExecutor())
+        {
+            @Override
+            public void triggerProcessQueuedQueries()
+            {
+                // No op to allow the test fine-grained control about when the next query starts.
+            }
+        };
+        root.setMaxQueuedQueries(4);
+        root.setHardConcurrencyLimit(2);
+        root.setSchedulingPolicy(WEIGHTED_FAIR);
+
+        InternalResourceGroup group1 = root.getOrCreateSubGroup("1");
+        group1.setMaxQueuedQueries(4);
+        group1.setHardConcurrencyLimit(2);
+        InternalResourceGroup group2 = root.getOrCreateSubGroup("2");
+        group2.setMaxQueuedQueries(4);
+        group2.setHardConcurrencyLimit(2);
+        group2.setSchedulingWeight(100);
+
+        MockManagedQueryExecution group1Running = new MockManagedQueryExecutionBuilder().build();
+        MockManagedQueryExecution group2Running = new MockManagedQueryExecutionBuilder().build();
+        group1.run(group1Running);
+        group2.run(group2Running);
+        assertThat(group1Running.getState()).isEqualTo(RUNNING);
+        assertThat(group2Running.getState()).isEqualTo(RUNNING);
+
+        MockManagedQueryExecution group1Queued = new MockManagedQueryExecutionBuilder().build();
+        MockManagedQueryExecution group2Queued = new MockManagedQueryExecutionBuilder().build();
+        group1.run(group1Queued);
+        group2.run(group2Queued);
+        assertThat(group1Queued.getState()).isEqualTo(QUEUED);
+        assertThat(group2Queued.getState()).isEqualTo(QUEUED);
+
+        // With equal utilization, the larger share wins. Updating group1's weight must update the
+        // existing entry in the parent's WeightedFairQueue; otherwise group2 would still be selected.
+        group1.setSchedulingWeight(100);
+        root.setHardConcurrencyLimit(3);
+        root.updateGroupsAndProcessQueuedQueries();
+
+        // Equal weights are resolved by the queue's logical creation order, so group1 should run first.
+        assertThat(group1Queued.getState()).isEqualTo(RUNNING);
+        assertThat(group2Queued.getState()).isEqualTo(QUEUED);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("nonPriorityPolicies")
+    public void testChangingParentToQueryPriorityIsAtomicWhenChildPolicyConflicts(SchedulingPolicy conflictingPolicy)
+    {
+        InternalResourceGroup root = new InternalResourceGroup("root", (_, _) -> {}, directExecutor())
+        {
+            @Override
+            public void triggerProcessQueuedQueries()
+            {
+                // No op to allow the test fine-grained control about when the next query starts.
+            }
+        };
+        root.setMaxQueuedQueries(10);
+        root.setHardConcurrencyLimit(0);
+        InternalResourceGroup child = root.getOrCreateSubGroup("child");
+        child.setMaxQueuedQueries(10);
+        child.setHardConcurrencyLimit(1);
+        child.setSchedulingPolicy(conflictingPolicy);
+        InternalResourceGroup grandchild = child.getOrCreateSubGroup("grandchild");
+        grandchild.setMaxQueuedQueries(10);
+        grandchild.setHardConcurrencyLimit(1);
+
+        MockManagedQueryExecution lowPriorityQuery = new MockManagedQueryExecutionBuilder()
+                .withPriority(1)
+                .build();
+        MockManagedQueryExecution highPriorityQuery = new MockManagedQueryExecutionBuilder()
+                .withPriority(100)
+                .build();
+        grandchild.run(lowPriorityQuery);
+        grandchild.run(highPriorityQuery);
+        assertThat(lowPriorityQuery.getState()).isEqualTo(QUEUED);
+        assertThat(highPriorityQuery.getState()).isEqualTo(QUEUED);
+
+        assertThatThrownBy(() -> root.setSchedulingPolicy(QUERY_PRIORITY))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Explicit scheduling policy");
+
+        assertThat(root.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(child.getSchedulingPolicy()).isEqualTo(conflictingPolicy);
+        assertThat(grandchild.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(root.getQueuedQueries()).isEqualTo(2);
+        assertThat(child.getQueuedQueries()).isEqualTo(2);
+        assertThat(grandchild.getQueuedQueries()).isEqualTo(2);
+
+        // The failed transition must not have changed any queue ordering. The FAIR leaf remains FIFO.
+        root.setHardConcurrencyLimit(1);
+        root.updateGroupsAndProcessQueuedQueries();
+        assertThat(lowPriorityQuery.getState()).isEqualTo(RUNNING);
+        assertThat(highPriorityQuery.getState()).isEqualTo(QUEUED);
+    }
+
+    private static Stream<SchedulingPolicy> nonPriorityPolicies()
+    {
+        return nonPrioritySchedulingPolicies().stream();
+    }
+
+    private static Stream<ParentChildPolicyTransitionScenario> parentChildPolicyTransitionScenarios()
+    {
+        List<ParentChildPolicyTransitionScenario> scenarios = new ArrayList<>();
+        for (SchedulingPolicy parentPolicy : nonPrioritySchedulingPolicies()) {
+            for (SchedulingPolicy childPolicy : nonPrioritySchedulingPolicies()) {
+                scenarios.add(scenario(
+                        "NonPriority/NonPriority; A -> NULL (" + parentPolicy + "/" + childPolicy + ")",
+                        parentPolicy,
+                        childPolicy,
+                        Change.PARENT,
+                        parentPolicy,
+                        childPolicy,
+                        FAIR,
+                        childPolicy));
+            }
+            scenarios.add(scenario(
+                    "NonPriority/Priority; A -> NULL (" + parentPolicy + ")",
+                    parentPolicy,
+                    QUERY_PRIORITY,
+                    Change.PARENT,
+                    parentPolicy,
+                    QUERY_PRIORITY,
+                    FAIR,
+                    QUERY_PRIORITY));
+            scenarios.add(scenario(
+                    "NonPriority/NULL; A -> NULL (" + parentPolicy + ")",
+                    parentPolicy,
+                    null,
+                    Change.PARENT,
+                    parentPolicy,
+                    FAIR,
+                    FAIR,
+                    FAIR));
+            scenarios.add(invalidScenario(
+                    "Priority/NonPriority; A -> NULL (" + parentPolicy + ")",
+                    QUERY_PRIORITY,
+                    parentPolicy));
+
+            for (SchedulingPolicy childPolicy : nonPrioritySchedulingPolicies()) {
+                scenarios.add(scenario(
+                        "NonPriority/NonPriority; B -> NULL (" + parentPolicy + "/" + childPolicy + ")",
+                        parentPolicy,
+                        childPolicy,
+                        Change.CHILD,
+                        parentPolicy,
+                        childPolicy,
+                        parentPolicy,
+                        FAIR));
+            }
+            scenarios.add(scenario(
+                    "NonPriority/Priority; B -> NULL (" + parentPolicy + ")",
+                    parentPolicy,
+                    QUERY_PRIORITY,
+                    Change.CHILD,
+                    parentPolicy,
+                    QUERY_PRIORITY,
+                    parentPolicy,
+                    FAIR));
+            scenarios.add(scenario(
+                    "NonPriority/NULL; B remains NULL (" + parentPolicy + ")",
+                    parentPolicy,
+                    null,
+                    Change.NONE,
+                    parentPolicy,
+                    FAIR,
+                    parentPolicy,
+                    FAIR));
+            scenarios.add(invalidScenario(
+                    "Priority/NonPriority; B -> NULL (" + parentPolicy + ")",
+                    QUERY_PRIORITY,
+                    parentPolicy));
+
+            scenarios.add(scenario(
+                    "NULL/NonPriority; B -> NULL (" + parentPolicy + ")",
+                    null,
+                    parentPolicy,
+                    Change.CHILD,
+                    FAIR,
+                    parentPolicy,
+                    FAIR,
+                    FAIR));
+        }
+
+        scenarios.add(scenario("Priority/Priority; A -> NULL", QUERY_PRIORITY, QUERY_PRIORITY, Change.PARENT, QUERY_PRIORITY, QUERY_PRIORITY, FAIR, QUERY_PRIORITY));
+        scenarios.add(scenario("Priority/NULL; A -> NULL", QUERY_PRIORITY, null, Change.PARENT, QUERY_PRIORITY, QUERY_PRIORITY, FAIR, FAIR));
+        scenarios.add(scenario("Priority/Priority; B -> NULL", QUERY_PRIORITY, QUERY_PRIORITY, Change.CHILD, QUERY_PRIORITY, QUERY_PRIORITY, QUERY_PRIORITY, QUERY_PRIORITY));
+        scenarios.add(scenario("Priority/NULL; B remains NULL", QUERY_PRIORITY, null, Change.NONE, QUERY_PRIORITY, QUERY_PRIORITY, QUERY_PRIORITY, QUERY_PRIORITY));
+        scenarios.add(scenario("NULL/Priority; B -> NULL", null, QUERY_PRIORITY, Change.CHILD, FAIR, QUERY_PRIORITY, FAIR, FAIR));
+        scenarios.add(scenario("NULL/NULL; B remains NULL", null, null, Change.NONE, FAIR, FAIR, FAIR, FAIR));
+        return scenarios.stream();
+    }
+
+    private static List<SchedulingPolicy> nonPrioritySchedulingPolicies()
+    {
+        return List.of(FAIR, WEIGHTED, WEIGHTED_FAIR);
+    }
+
+    private static ParentChildPolicyTransitionScenario scenario(
+            String name,
+            SchedulingPolicy originalParentPolicy,
+            SchedulingPolicy originalChildPolicy,
+            Change change,
+            SchedulingPolicy expectedParentPolicyBeforeChange,
+            SchedulingPolicy expectedChildPolicyBeforeChange,
+            SchedulingPolicy expectedParentPolicyAfterChange,
+            SchedulingPolicy expectedChildPolicyAfterChange)
+    {
+        return new ParentChildPolicyTransitionScenario(
+                name,
+                Optional.ofNullable(originalParentPolicy),
+                Optional.ofNullable(originalChildPolicy),
+                change,
+                expectedParentPolicyBeforeChange,
+                expectedChildPolicyBeforeChange,
+                expectedParentPolicyAfterChange,
+                expectedChildPolicyAfterChange,
+                true);
+    }
+
+    private static ParentChildPolicyTransitionScenario invalidScenario(String name, SchedulingPolicy originalParentPolicy, SchedulingPolicy originalChildPolicy)
+    {
+        return new ParentChildPolicyTransitionScenario(
+                name,
+                Optional.of(originalParentPolicy),
+                Optional.of(originalChildPolicy),
+                Change.NONE,
+                null,
+                null,
+                null,
+                null,
+                false);
+    }
+
+    private static void configureSchedulingPolicy(InternalResourceGroup group, Optional<SchedulingPolicy> policy)
+    {
+        policy.ifPresentOrElse(group::setSchedulingPolicy, group::resetSchedulingPolicyToDefault);
+    }
+
+    private enum Change
+    {
+        PARENT,
+        CHILD,
+        NONE
+    }
+
+    private record ParentChildPolicyTransitionScenario(
+            String name,
+            Optional<SchedulingPolicy> originalParentPolicy,
+            Optional<SchedulingPolicy> originalChildPolicy,
+            Change change,
+            SchedulingPolicy expectedParentPolicyBeforeChange,
+            SchedulingPolicy expectedChildPolicyBeforeChange,
+            SchedulingPolicy expectedParentPolicyAfterChange,
+            SchedulingPolicy expectedChildPolicyAfterChange,
+            boolean valid)
+    {
+        @Override
+        public String toString()
+        {
+            return name;
+        }
     }
 
     @Test

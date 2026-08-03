@@ -111,6 +111,8 @@ public class InternalResourceGroup
     @GuardedBy("root")
     private SchedulingPolicy schedulingPolicy = FAIR;
     @GuardedBy("root")
+    private boolean schedulingPolicyExplicit;
+    @GuardedBy("root")
     private boolean jmxExport;
     private volatile boolean disabled;
 
@@ -551,7 +553,9 @@ public class InternalResourceGroup
         checkArgument(weight > 0, "weight must be positive");
         synchronized (root) {
             this.schedulingWeight = weight;
-            if (parent.isPresent() && parent.get().schedulingPolicy == WEIGHTED && parent.get().eligibleSubGroups.contains(this)) {
+            if (parent.isPresent() &&
+                    (parent.get().schedulingPolicy == WEIGHTED || parent.get().schedulingPolicy == WEIGHTED_FAIR) &&
+                    parent.get().eligibleSubGroups.contains(this)) {
                 parent.get().addOrUpdateSubGroup(this);
             }
         }
@@ -569,24 +573,66 @@ public class InternalResourceGroup
     @Override
     public void setSchedulingPolicy(SchedulingPolicy policy)
     {
-        setSchedulingPolicy(policy, true);
+        setSchedulingPolicyInternal(policy, true, true);
     }
 
-    private void setSchedulingPolicy(SchedulingPolicy policy, boolean checkPriority)
+    @Override
+    public void resetSchedulingPolicyToDefault()
     {
         synchronized (root) {
-            if (policy == schedulingPolicy) {
+            schedulingPolicyExplicit = false;
+            SchedulingPolicy defaultPolicy = parent.isPresent() && parent.get().schedulingPolicy == QUERY_PRIORITY ? QUERY_PRIORITY : FAIR;
+            setSchedulingPolicyInternal(defaultPolicy, false, false);
+        }
+    }
+
+    private void setInheritedSchedulingPolicy(SchedulingPolicy policy)
+    {
+        synchronized (root) {
+            if (schedulingPolicyExplicit) {
+                checkArgument(
+                        policy == QUERY_PRIORITY && schedulingPolicy == QUERY_PRIORITY,
+                        "Explicit scheduling policy for %s conflicts with inherited policy %s",
+                        id,
+                        policy);
                 return;
             }
+            setSchedulingPolicyInternal(policy, false, false);
+        }
+    }
 
+    private void checkCanInheritQueryPriority()
+    {
+        synchronized (root) {
+            checkArgument(
+                    !schedulingPolicyExplicit || schedulingPolicy == QUERY_PRIORITY,
+                    "Explicit scheduling policy for %s conflicts with inherited policy %s",
+                    id,
+                    QUERY_PRIORITY);
+            for (InternalResourceGroup group : subGroups.values()) {
+                group.checkCanInheritQueryPriority();
+            }
+        }
+    }
+
+    private void setSchedulingPolicyInternal(SchedulingPolicy policy, boolean explicit, boolean checkPriority)
+    {
+        synchronized (root) {
             if (checkPriority && parent.isPresent() && parent.get().schedulingPolicy == QUERY_PRIORITY) {
                 checkArgument(policy == QUERY_PRIORITY, "Parent of %s uses query priority scheduling, so %s must also", id, id);
             }
 
-            if (policy != QUERY_PRIORITY && schedulingPolicy == QUERY_PRIORITY) {
-                // Sub groups inherit query-priority scheduling from their parent.
+            if (policy == schedulingPolicy) {
+                if (explicit) {
+                    schedulingPolicyExplicit = true;
+                }
+                return;
+            }
+
+            SchedulingPolicy previousPolicy = schedulingPolicy;
+            if (policy == QUERY_PRIORITY) {
                 for (InternalResourceGroup group : subGroups.values()) {
-                    group.setSchedulingPolicy(FAIR, false);
+                    group.checkCanInheritQueryPriority();
                 }
             }
 
@@ -607,16 +653,30 @@ public class InternalResourceGroup
                     queryQueue = new IndexedPriorityQueue<>();
                 }
                 case QUERY_PRIORITY -> {
-                    // Sub groups must use query priority to ensure ordering
-                    for (InternalResourceGroup group : subGroups.values()) {
-                        group.setSchedulingPolicy(QUERY_PRIORITY);
-                    }
                     queue = new IndexedPriorityQueue<>();
                     queryQueue = new IndexedPriorityQueue<>();
                 }
                 default -> throw new UnsupportedOperationException("Unsupported scheduling policy: " + policy);
             }
             schedulingPolicy = policy;
+            schedulingPolicyExplicit = explicit;
+
+            if (policy == QUERY_PRIORITY) {
+                // Sub groups must use query priority before the parent queue is rebuilt because
+                // rebuilding the parent queue reads the highest priority from each sub group.
+                for (InternalResourceGroup group : subGroups.values()) {
+                    group.setInheritedSchedulingPolicy(QUERY_PRIORITY);
+                }
+            }
+            else if (previousPolicy == QUERY_PRIORITY) {
+                // Only sub groups that inherited query-priority scheduling should be reset.
+                for (InternalResourceGroup group : subGroups.values()) {
+                    if (!group.schedulingPolicyExplicit) {
+                        group.setSchedulingPolicyInternal(FAIR, false, false);
+                    }
+                }
+            }
+
             while (!eligibleSubGroups.isEmpty()) {
                 InternalResourceGroup group = eligibleSubGroups.poll();
                 addOrUpdateSubGroup(queue, group);
@@ -672,7 +732,7 @@ public class InternalResourceGroup
             InternalResourceGroup subGroup = new InternalResourceGroup(Optional.of(this), name, jmxExportListener, executor);
             // Sub group must use query priority to ensure ordering
             if (schedulingPolicy == QUERY_PRIORITY) {
-                subGroup.setSchedulingPolicy(QUERY_PRIORITY);
+                subGroup.setInheritedSchedulingPolicy(QUERY_PRIORITY);
             }
             subGroups.put(name, subGroup);
             return subGroup;

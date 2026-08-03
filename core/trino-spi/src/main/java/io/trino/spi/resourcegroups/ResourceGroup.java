@@ -108,6 +108,17 @@ public interface ResourceGroup
      */
     void setSchedulingPolicy(SchedulingPolicy policy);
 
+    /**
+     * Resets the scheduling policy to the policy implied by the group hierarchy and defaults.
+     *
+     * <p>The default implementation resets the policy to {@link SchedulingPolicy#FAIR}.
+     * Implementations that support inherited scheduling policies may override this method.</p>
+     */
+    default void resetSchedulingPolicyToDefault()
+    {
+        setSchedulingPolicy(SchedulingPolicy.FAIR);
+    }
+
     boolean getJmxExport();
 
     /**
