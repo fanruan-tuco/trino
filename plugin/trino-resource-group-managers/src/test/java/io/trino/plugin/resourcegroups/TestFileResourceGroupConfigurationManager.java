@@ -37,6 +37,8 @@ import static io.trino.plugin.resourcegroups.TestingResourceGroups.groupIdTempla
 import static io.trino.plugin.resourcegroups.TestingResourceGroups.managerSpec;
 import static io.trino.plugin.resourcegroups.TestingResourceGroups.resourceGroupSpec;
 import static io.trino.plugin.resourcegroups.TestingResourceGroups.selectorSpec;
+import static io.trino.spi.resourcegroups.ResourceGroup.DEFAULT_SCHEDULING_WEIGHT;
+import static io.trino.spi.resourcegroups.SchedulingPolicy.FAIR;
 import static io.trino.spi.resourcegroups.SchedulingPolicy.WEIGHTED;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -223,7 +225,7 @@ public class TestFileResourceGroupConfigurationManager
         assertThat(global.getMaxQueuedQueries()).isEqualTo(1000);
         assertThat(global.getHardConcurrencyLimit()).isEqualTo(100);
         assertThat(global.getSchedulingPolicy()).isEqualTo(WEIGHTED);
-        assertThat(global.getSchedulingWeight()).isEqualTo(0);
+        assertThat(global.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
         assertThat(global.getJmxExport()).isTrue();
 
         ResourceGroupId subId = new ResourceGroupId(globalId, "sub");
@@ -232,7 +234,7 @@ public class TestFileResourceGroupConfigurationManager
         assertThat(sub.getSoftMemoryLimitBytes()).isEqualTo(DataSize.of(2, MEGABYTE).toBytes());
         assertThat(sub.getHardConcurrencyLimit()).isEqualTo(3);
         assertThat(sub.getMaxQueuedQueries()).isEqualTo(4);
-        assertThat(sub.getSchedulingPolicy()).isNull();
+        assertThat(sub.getSchedulingPolicy()).isEqualTo(FAIR);
         assertThat(sub.getSchedulingWeight()).isEqualTo(5);
         assertThat(sub.getJmxExport()).isFalse();
         assertThat(sub.getHardPhysicalDataScanLimitBytes()).isEqualTo(DataSize.of(10, MEGABYTE).toBytes());
@@ -243,7 +245,7 @@ public class TestFileResourceGroupConfigurationManager
         manager.configure(subNoSoftMemoryLimit, new SelectionContext<>(subIdNoSoftMemoryLimit, new ResourceGroupIdTemplate("global.sub_no_soft_memory_limit")));
         assertThat(subNoSoftMemoryLimit.getSoftMemoryLimitBytes()).isEqualTo(MEMORY_POOL_SIZE);
         assertThat(subNoSoftMemoryLimit.getHardConcurrencyLimit()).isEqualTo(4);
-        assertThat(subNoSoftMemoryLimit.getSchedulingWeight()).isEqualTo(1);
+        assertThat(subNoSoftMemoryLimit.getSchedulingWeight()).isEqualTo(DEFAULT_SCHEDULING_WEIGHT);
     }
 
     @Test

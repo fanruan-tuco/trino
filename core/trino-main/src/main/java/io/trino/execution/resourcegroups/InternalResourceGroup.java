@@ -79,8 +79,6 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 public class InternalResourceGroup
         implements ResourceGroup
 {
-    public static final int DEFAULT_WEIGHT = 1;
-
     private final InternalResourceGroup root;
     private final Optional<InternalResourceGroup> parent;
     private final ResourceGroupId id;
@@ -109,7 +107,7 @@ public class InternalResourceGroup
     @GuardedBy("root")
     private long physicalDataScanQuotaGenerationBytesPerSecond = Long.MAX_VALUE;
     @GuardedBy("root")
-    private int schedulingWeight = DEFAULT_WEIGHT;
+    private int schedulingWeight = ResourceGroup.DEFAULT_SCHEDULING_WEIGHT;
     @GuardedBy("root")
     private SchedulingPolicy schedulingPolicy = FAIR;
     @GuardedBy("root")

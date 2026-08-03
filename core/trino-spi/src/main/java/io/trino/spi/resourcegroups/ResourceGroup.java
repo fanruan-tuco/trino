@@ -17,6 +17,11 @@ import java.time.Duration;
 
 public interface ResourceGroup
 {
+    /**
+     * Default scheduling weight for a resource group.
+     */
+    int DEFAULT_SCHEDULING_WEIGHT = 1;
+
     ResourceGroupId getId();
 
     long getSoftMemoryLimitBytes();
