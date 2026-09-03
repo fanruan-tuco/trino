@@ -75,6 +75,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.PrimitiveIterator;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.ObjLongConsumer;
@@ -93,8 +94,6 @@ import static io.trino.parquet.ParquetWriteValidation.WriteChecksumBuilder.creat
 import static io.trino.parquet.reader.ListColumnReader.calculateCollectionOffsets;
 import static io.trino.parquet.reader.PageReader.createPageReader;
 import static io.trino.spi.block.Bitmap.isSet;
-import static io.trino.spi.block.Bitmap.set;
-import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
@@ -136,6 +135,10 @@ public class ParquetReader
      * Index in the current group of the next row
      */
     private long nextRowInGroup;
+    // Row indexes within the current row group selected by the column index filter, null when every row is read
+    private PrimitiveIterator.OfLong currentGroupSelectedRows;
+    // File row numbers of the current batch, null unless the row number column is requested and the column index filter selected the rows
+    private long[] currentBatchRowNumbers;
     private int batchSize;
     private int nextBatchSize = INITIAL_BATCH_SIZE;
     private final Map<Integer, ColumnReader> columnReaders;
@@ -292,6 +295,8 @@ public class ParquetReader
         private final int expectedPageId = currentPageId;
         private final Block[] blocks = new Block[columnFields.size() + (appendRowNumberColumn ? 1 : 0)];
         private final int rowNumberColumnIndex = appendRowNumberColumn ? columnFields.size() : -1;
+        private final long batchStartRow = lastBatchStartRow();
+        private final long[] batchRowNumbers = currentBatchRowNumbers;
         private SelectedPositions selectedPositions;
 
         private long sizeInBytes;
@@ -325,6 +330,7 @@ public class ParquetReader
         {
             return INSTANCE_SIZE +
                     sizeOf(blocks) +
+                    sizeOf(batchRowNumbers) +
                     selectedPositions.retainedSizeInBytes();
         }
 
@@ -333,6 +339,9 @@ public class ParquetReader
         {
             consumer.accept(this, INSTANCE_SIZE);
             consumer.accept(blocks, sizeOf(blocks));
+            if (batchRowNumbers != null) {
+                consumer.accept(batchRowNumbers, sizeOf(batchRowNumbers));
+            }
             consumer.accept(selectedPositions, selectedPositions.retainedSizeInBytes());
             for (Block block : blocks) {
                 if (block != null) {
@@ -354,7 +363,7 @@ public class ParquetReader
             Block block = blocks[channel];
             if (block == null) {
                 if (channel == rowNumberColumnIndex) {
-                    block = selectedPositions.createRowNumberBlock(lastBatchStartRow());
+                    block = selectedPositions.createRowNumberBlock(batchStartRow, batchRowNumbers);
                 }
                 else {
                     try {
@@ -419,12 +428,17 @@ public class ParquetReader
             return block.getPositions(positions, 0, positionCount);
         }
 
-        public Block createRowNumberBlock(long startRowNumber)
+        public Block createRowNumberBlock(long batchStartRow, @Nullable long[] batchRowNumbers)
         {
             long[] rowNumbers = new long[positionCount];
             for (int i = 0; i < positionCount; i++) {
                 int position = positions == null ? i : positions[i];
-                rowNumbers[i] = startRowNumber + position;
+                if (batchRowNumbers == null) {
+                    rowNumbers[i] = batchStartRow + position;
+                }
+                else {
+                    rowNumbers[i] = batchRowNumbers[position];
+                }
             }
             return new LongArrayBlock(positionCount, Optional.empty(), rowNumbers);
         }
@@ -467,8 +481,21 @@ public class ParquetReader
         batchSize = toIntExact(min(batchSize, currentGroupRowCount - nextRowInGroup));
 
         nextRowInGroup += batchSize;
+        currentBatchRowNumbers = null;
+        if (appendRowNumberColumn && currentGroupSelectedRows != null) {
+            currentBatchRowNumbers = selectedBatchRowNumbers();
+        }
         columnReaders.values().forEach(reader -> reader.prepareNextRead(batchSize));
         return batchSize;
+    }
+
+    private long[] selectedBatchRowNumbers()
+    {
+        long[] rowNumbers = new long[batchSize];
+        for (int i = 0; i < batchSize; i++) {
+            rowNumbers[i] = firstRowIndexInGroup + currentGroupSelectedRows.nextLong();
+        }
+        return rowNumbers;
     }
 
     private boolean advanceToNextRowGroup()
@@ -493,6 +520,7 @@ public class ParquetReader
         firstRowIndexInGroup = rowGroupInfo.fileRowOffset();
         currentGroupRowCount = currentBlockMetadata.getRowCount();
         FilteredRowRanges currentGroupRowRanges = blockRowRanges[currentRowGroup];
+        currentGroupSelectedRows = null;
         log.debug("advanceToNextRowGroup dataSource %s, currentRowGroup %d, rowRanges %s, currentBlockMetadata %s", dataSource.getId(), currentRowGroup, currentGroupRowRanges, currentBlockMetadata);
         if (currentGroupRowRanges != null) {
             long rowCount = currentGroupRowRanges.getRowCount();
@@ -503,6 +531,7 @@ public class ParquetReader
                 return advanceToNextRowGroup();
             }
             currentGroupRowCount = rowCount;
+            currentGroupSelectedRows = currentGroupRowRanges.getParquetRowRanges().iterator();
         }
         nextRowInGroup = 0L;
         initializeColumnReaders();
@@ -529,33 +558,23 @@ public class ParquetReader
         ColumnChunk metadataChunk = readColumnChunk(field.getMetadata());
         ColumnChunk valueChunk = readColumnChunk(field.getValue());
 
-        // position count and nulls are derived from metadata def levels
-        int positionsCount = metadataChunk.getDefinitionLevels().length;
-        int variantDefLevel = field.getDefinitionLevel();
-        long[] valueIsValid = null;
-        for (int i = 0; i < positionsCount; i++) {
-            if (metadataChunk.getDefinitionLevels()[i] >= variantDefLevel) {
-                if (valueIsValid != null) {
-                    set(valueIsValid, 0, i);
-                }
-            }
-            else if (valueIsValid == null) {
-                valueIsValid = new long[wordsForBits(positionsCount)];
-                for (int position = 0; position < i; position++) {
-                    set(valueIsValid, 0, position);
-                }
-            }
-        }
+        StructColumnReader.RowBlockPositions variantPositions = StructColumnReader.calculateStructOffsets(
+                field,
+                metadataChunk.getDefinitionLevels(),
+                metadataChunk.getRepetitionLevels());
+        int positionsCount = variantPositions.positionsCount();
+        Optional<long[]> valueIsValid = variantPositions.valueIsValid();
 
         // if isNull is present, we need to convert the blocks to not-null-suppressed blocks
         Block metadataBlock = metadataChunk.getBlock();
         Block valueBlock = valueChunk.getBlock();
-        if (valueIsValid != null) {
-            metadataBlock = toNotNullSupressedBlock(positionsCount, valueIsValid, metadataBlock);
-            valueBlock = toNotNullSupressedBlock(positionsCount, valueIsValid, valueBlock);
+        if (valueIsValid.isPresent()) {
+            long[] variantIsValid = valueIsValid.orElseThrow();
+            metadataBlock = toNotNullSupressedBlock(positionsCount, variantIsValid, metadataBlock);
+            valueBlock = toNotNullSupressedBlock(positionsCount, variantIsValid, valueBlock);
         }
 
-        Block variantBlock = VariantBlock.create(positionsCount, metadataBlock, valueBlock, Optional.ofNullable(valueIsValid));
+        Block variantBlock = VariantBlock.create(positionsCount, metadataBlock, valueBlock, valueIsValid);
         return new ColumnChunk(variantBlock, metadataChunk.getDefinitionLevels(), metadataChunk.getRepetitionLevels());
     }
 
